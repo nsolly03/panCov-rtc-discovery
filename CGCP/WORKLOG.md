@@ -1856,3 +1856,108 @@ residue bounding box + 10Å buffer. Verified in previous session (Entry 060).
 4. [ ] Stage 2 ADMET on top hits after docking completes (Entry 061)
 
 Status: ✅ All receptors ready — VFUparr setup is the immediate blocker
+
+---
+
+Entry 063 — VFUparr is not VirtualFlow: pipeline rebuilt on VFVS (Session: 2026-12-27)
+Type: Method correction + new script
+
+## Finding — the tool we were using is a fork, not VirtualFlow
+
+Read the whole of docs.virtual-flow.org (~30 pages; the site publishes an
+`llms.txt` index that maps all of it). The VirtualFlow GitHub org holds five
+repos: **VFVS**, **VFLP**, **VFTools** — the actual VirtualFlow — plus **VFU**
+and **VFUparr**, described as "a streamlined version of VirtualFlow that
+combines VFVS and VFLP".
+
+`setup_cgcp_vfuparr.sh` (Entry 062) was built on VFUparr. The differences are
+not cosmetic:
+
+| | VFVS (real VirtualFlow) | VFUparr (Entry 062) |
+|---|---|---|
+| Ligand input | Hierarchical tar.gz collections | One flat SMILES file, `SMILES,ID` |
+| Ligand prep | Separate (VFLP), pre-done | Inline, re-done every run |
+| Output | Tar archive per collection | Loose `OUTPUT_*.txt` + pose files |
+| Config | `all.ctrl` + per-scenario `config.txt` | Single flat `all.ctrl` |
+| Interfaces | Native multi-scenario | One directory per interface |
+
+**This is the root cause of the inode problem.** VFUparr writes loose
+per-ligand files — the pattern behind `04-hits/CGCP_run2_tier2_10M/`
+(3.46 M .pdbqt). At 225 M × 9 no filesystem survives it.
+
+It also matters for FRIA-B1: the proposal promises VirtualFlow and names
+Gorgulla as collaborator. VFUparr is a third-party fork.
+
+## The architecture that fixes it
+
+VFVS ligand databases are a 6-level hierarchy — metatranche (2 letters) →
+tranche → **collection (a tar.gz holding thousands of ligands)** → ligands.
+With `outputfiles_level=collection`, output is one archive per collection.
+A 10^8-compound screen costs ~10^4 inodes instead of ~10^8.
+
+## Two further corrections
+
+1. **Enamine REAL ships ready-to-dock in VirtualFlow format** (1.4 B molecules,
+   prepared with VFLP) from https://virtual-flow.org/real-library, with a
+   collection-lengths file. Library subsetting is a `grep` on that file into
+   `tools/templates/todo.all`. **Scripts 12 and 13 (our own RDKit/Meeko
+   conversion) are not needed for the production screen.**
+
+2. **Exhaustiveness was an order of magnitude too high.** Entry 062 used 8
+   (script 15 uses 16). FRIA-B1 Fig. 2 specifies QuickVina2 at
+   **exhaustiveness 1** — deliberately, because VFVS has a *multistaging*
+   feature: cheap first pass over the full library, then re-dock top hits at
+   higher exhaustiveness / more replicas. 225 M × 9 at exhaustiveness 8 is
+   ~2 billion high-cost dockings and is not feasible.
+
+## New script — setup_cgcp_vfvs.sh
+
+`CGCP/scripts/phase-2/setup_cgcp_vfvs.sh` (389 lines), replaces
+`setup_cgcp_vfuparr.sh`. Syntax-checked; its `all.ctrl` patcher is unit-tested
+(rewrites existing keys, fails loudly on an absent key rather than appending
+one the workflow would ignore). **Not yet run — needs NIC5.**
+
+- **One workflow, 9 docking scenarios** (not 9 workflows): VFVS docks each
+  ligand under every scenario, so the library is traversed and decompressed
+  once for all 9 interfaces, not nine times. One todo list, one `vf_report.sh`.
+- `outputfiles_level=collection` — the inode fix.
+- `STAGE=1` (default): qvina02, exhaustiveness 1, 1 replica.
+  `STAGE=2`: vina, exhaustiveness 16, 3 replicas.
+- v3 boxes carried over unchanged from Entry 060.
+- Refuses to run if `output-files/complete/` is non-empty, because
+  `vf_prepare_folders.sh` **deletes** `output-files/` and `workflow/`.
+- Docking binaries ship bundled in `tools/bin` (all but ADFR) — no build step.
+
+## Gotchas recorded from the docs
+
+- Paths in `config.txt` must be **relative to `tools/`** — VirtualFlow launches
+  every docking program from there.
+- Keep the `cpu` line in each config; VFVS overwrites its value with
+  `cpus_per_queue`.
+- The `vf_start_jobline.sh` submission delay is not cosmetic: too short and
+  concurrent joblines **corrupt the central task list**. Derive it by grepping
+  job logs for "The todo lists for the queues" and averaging the refill time.
+- The official troubleshooting page is empty ("Will be added with feedback from
+  future users") — there is no documented inode guidance because the
+  architecture is meant to prevent the problem.
+- "VirtualFlow 2.0", cited in the FRIA-B1 proposal, may not be public: the docs
+  are `documentation-vf1` throughout and the VFVS repo shows only branch
+  `vfvs-1` (updated Aug 2025). Confirm with Gorgulla before relying on it.
+- Docs MCP server added to `~/projects/.mcp.json` as `virtualflow-docs`
+  (https://docs.virtual-flow.org/documentation-vf1/~gitbook/mcp).
+
+## Immediate Next Steps
+1. [ ] Download Enamine REAL in VirtualFlow format + `length.all` to
+       `$GLOBALSCRATCH/rtc-screening/enamine/real-vf/`
+2. [ ] Verify `SLURM_ACCOUNT` is the real CECI project account (carried over
+       from Entry 062, where it was already flagged "adjust if needed")
+3. [ ] Transfer and run: `bash setup_cgcp_vfvs.sh` (small `TRANCHE_FILTER=^AA`)
+4. [ ] Dry run: `./vf_start_jobline.sh 1 1 templates/template1.slurm.sh false 1`
+5. [ ] One live jobline, confirm a collection completes, then scale out
+6. [ ] Stage 2 re-dock of stage-1 hits, then ADMET (Entry 061)
+
+## Superseded
+- Entry 062 "VFUparr Setup — PENDING": do not run `setup_cgcp_vfuparr.sh`.
+- `setup_cgcp_vfuparr.sh` kept for history only.
+
+Status: ⏳ Script ready, unrun — Enamine REAL in VF format is the new blocker
