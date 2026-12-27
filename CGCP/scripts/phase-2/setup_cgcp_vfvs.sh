@@ -37,7 +37,8 @@ set -euo pipefail
 # -----------------------------------------------------------------------------
 # PATHS
 # -----------------------------------------------------------------------------
-SCRATCH="/scratch/ulg/gigambd/onsekuye"
+# Override on NIC5 if $GLOBALSCRATCH differs: SCRATCH=$GLOBALSCRATCH bash setup_cgcp_vfvs.sh
+SCRATCH="${SCRATCH:-${GLOBALSCRATCH:-/scratch/ulg/gigambd/onsekuye}}"
 VFVS_ROOT="${VFVS_ROOT:-$SCRATCH/cgcp-vfvs}"
 VFVS_REPO="$SCRATCH/VFVS-src"
 RECEPTORS="$SCRATCH/rtc-screening/receptors"
@@ -48,6 +49,10 @@ RECEPTORS="$SCRATCH/rtc-screening/receptors"
 LIBRARY_DIR="${LIBRARY_DIR:-$SCRATCH/rtc-screening/enamine/real-vf}"
 LENGTH_FILE="${LENGTH_FILE:-$LIBRARY_DIR/length.all}"
 
+# Temp directory for VirtualFlow. MUST live on scratch, never on the compute
+# node's /tmp or /dev/shm -- see the NODE SAFETY note in step 5.
+VF_TMP="${VF_TMP:-$SCRATCH/vf_tmp}"
+
 # Which tranches to screen. VFVS subsets the library by filtering the length
 # file -- this is the ONLY throttle on library size. '.' = everything (1.4B).
 # Start small: '^AA' is a few million compounds and proves the pipeline.
@@ -56,16 +61,41 @@ TRANCHE_FILTER="${TRANCHE_FILTER:-^AA}"
 # -----------------------------------------------------------------------------
 # SLURM settings for NIC5
 # -----------------------------------------------------------------------------
-SLURM_ACCOUNT="${SLURM_ACCOUNT:-ulg}"   # VERIFY: NIC5 wants your CECI project account
+# VERIFY THIS. Shell history shows '--account=ceci' was what actually ran on
+# NIC5 (under Prof. Twizere's account, host alias nic5-twizere), while
+# setup_cgcp_vfuparr.sh carried 'ulg' with the comment "adjust if needed".
+# A wrong account means jobs are rejected at submission -- harmless, but check
+# with `sacctmgr show assoc user=$USER format=account,partition` on NIC5.
+SLURM_ACCOUNT="${SLURM_ACCOUNT:-ceci}"
 SLURM_PARTITION="batch"
 SLURM_WALLTIME="1-00:00:00"
 JOB_LETTER="c"                           # distinguishes this workflow in job names
 
-# Node geometry. cpus_per_queue=1 is the VirtualFlow norm: parallelism comes
-# from running many single-CPU docking queues, not from multi-CPU Vina.
+# ---------------------------------------------------------------------------
+# NODE GEOMETRY -- READ THIS BEFORE RAISING ANY OF IT
+# ---------------------------------------------------------------------------
+# On 2026-12-?? job array 10642398 (cgcp-vfuparr/NSP12-NSP7/submit.sh) crashed
+# two NIC5 compute nodes and a third was killed by the sysadmin. Cause: VFUparr's
+# dataset_calc.py sized its multiprocessing pool from os.cpu_count() -- 64, the
+# node's core count -- while the job reserved --cpus-per-task=4. SLURM's cgroup
+# caps which cores you may use, not how many processes you may spawn, so 64
+# workers timeshared 4 cores; each spawned vina, which itself defaults to every
+# detected core; and 3 array tasks landed on one node. Result: load 127 on 64
+# cores, swap exhausted, every process in D state, node unresponsive.
+#
+# VFVS is structurally immune to that specific failure -- it launches exactly
+# queues_per_step queues of cpus_per_queue CPUs each, an explicit bounded
+# number, and writes `cpu = <cpus_per_queue>` into every docking config so Vina
+# cannot grab the whole node. But the invariant below must always hold:
+#
+#        QUEUES_PER_STEP * CPUS_PER_QUEUE  ==  CPUS_PER_STEP
+#
+# and CPUS_PER_STEP is what the job actually reserves. Start at 4 (the same
+# footprint the crashed job was supposed to have), confirm with `top` on the
+# node that you see exactly that many processes, and only then scale up.
 STEPS_PER_JOB=1
-CPUS_PER_STEP=64                         # NIC5 standard node
-QUEUES_PER_STEP=64
+CPUS_PER_STEP="${CPUS_PER_STEP:-4}"      # pilot: 4. Full NIC5 node: 64.
+QUEUES_PER_STEP="${QUEUES_PER_STEP:-4}"
 CPUS_PER_QUEUE=1
 
 # -----------------------------------------------------------------------------
@@ -86,6 +116,28 @@ elif [ "$STAGE" = "2" ]; then
     REPLICAS=3
 else
     echo "ERROR: STAGE must be 1 or 2 (got '$STAGE')" >&2
+    exit 1
+fi
+
+# --- Hard guard on the oversubscription invariant (see NODE GEOMETRY above) ---
+if [ $((QUEUES_PER_STEP * CPUS_PER_QUEUE)) -ne "$CPUS_PER_STEP" ]; then
+    echo "ERROR: QUEUES_PER_STEP($QUEUES_PER_STEP) * CPUS_PER_QUEUE($CPUS_PER_QUEUE)" >&2
+    echo "       != CPUS_PER_STEP($CPUS_PER_STEP) -- this oversubscribes the node." >&2
+    echo "       Job array 10642398 crashed two NIC5 nodes exactly this way." >&2
+    exit 1
+fi
+if [ "$CPUS_PER_STEP" -gt 64 ]; then
+    echo "ERROR: CPUS_PER_STEP=$CPUS_PER_STEP exceeds a NIC5 node (64 cores)." >&2
+    exit 1
+fi
+
+# --- Scratch path must exist: the sysadmin email for 10642398 cites
+# --- /scratch/users/o/n/onsekuye, while these scripts carry
+# --- /scratch/ulg/gigambd/onsekuye. Fail early rather than write to nowhere.
+if [ ! -d "$SCRATCH" ]; then
+    echo "ERROR: SCRATCH does not exist: $SCRATCH" >&2
+    echo "       Check \$GLOBALSCRATCH on NIC5 -- the path may have changed to" >&2
+    echo "       /scratch/users/o/n/onsekuye. Re-run with SCRATCH=<correct path>." >&2
     exit 1
 fi
 
@@ -164,7 +216,8 @@ else
     echo "      cloned branch vfvs-1"
 fi
 
-mkdir -p "$VFVS_ROOT"
+mkdir -p "$VFVS_ROOT" "$VF_TMP"
+echo "      temp dir on scratch: $VF_TMP"
 if [ -d "$VFVS_ROOT/tools" ]; then
     echo "      [SKIP] tools/ already present"
 else
@@ -297,9 +350,17 @@ set_ctrl docking_scenario_inputfolders "$SCENARIO_FOLDERS"  "$CTRL"
 set_ctrl energy_check        "true"              "$CTRL"
 set_ctrl energy_max          "10000"             "$CTRL"
 
-# Local scratch on the compute node; keeps workflow I/O off BeeGFS.
-set_ctrl tempdir_default     "\$TMPDIR"          "$CTRL"
-set_ctrl tempdir_fast        "/dev/shm"          "$CTRL"
+# NODE SAFETY -- do not change these to /tmp or /dev/shm.
+# WORKLOG Entry 039 (2026-03-23): "VirtualFlow /tmp issue fixed -- now uses
+# /scratch/ulg/gigambd/onsekuye/vf_tmp", after job 10521154 had to be
+# resubmitted. Filling a compute node's local /tmp makes that node unusable
+# for every other job on it. VirtualFlow's own defaults (/tmp, /dev/shm) are
+# the values that caused it, and /dev/shm is RAM-backed, so at
+# QUEUES_PER_STEP=$QUEUES_PER_STEP concurrent queues it risks OOM-ing the node
+# outright. Use the proven scratch path instead; with
+# outputfiles_level=collection the temp volume per queue is small.
+set_ctrl tempdir_default     "$VF_TMP"           "$CTRL"
+set_ctrl tempdir_fast        "$VF_TMP"           "$CTRL"
 
 # Per-ligand status logs: useful while validating, costly at full scale.
 if [ "$STAGE" = "1" ]; then
